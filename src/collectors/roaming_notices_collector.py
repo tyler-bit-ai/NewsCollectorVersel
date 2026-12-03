@@ -7,7 +7,9 @@ DB 의존을 제거하고 각 사 공지 페이지를 직접 파싱한다.
 from __future__ import annotations
 
 import html
+import json
 import logging
+import os
 import re
 import time
 from typing import Dict, List
@@ -125,7 +127,7 @@ def _collect_skt(limit: int) -> List[Dict[str, str]]:
 def _collect_lgu_via_jina(limit: int) -> List[Dict[str, str]]:
     """r.jina.ai 프록시 폴백 — 해외 데이터센터 IP(Vercel)에서 lguplus.com이
     Cloudflare 403으로 상시 차단될 때의 검증된 우회 경로(2026-11-11 실측)."""
-    body = _fetch(_JINA_PREFIX + _LGU_LIST_URL, attempts=2, timeout=40)
+    body = _fetch(_JINA_PREFIX + _LGU_LIST_URL, attempts=3, timeout=60)
     rows = [
         {
             "title": html.unescape(title).strip().lstrip("[").strip(),
@@ -172,6 +174,59 @@ _COLLECTORS = {
 }
 
 
+# --- 마지막 정상 산출 캐시 (일시 스크래핑 실패 시 빈 섹션 방지) ---
+# Vercel 런타임은 LGU를 r.jina.ai 프록시에 의존하는데, 무료 프록시의 일시
+# 타임아웃/레이트리밋으로 특정 날 발췌가 통째로 비는 사례가 있었다(2026-12-03).
+# 직전 성공 산출을 Upstash Redis에 7일간 보관해 실패 시 폴백한다.
+_NOTICES_CACHE_TTL = 7 * 24 * 3600
+
+
+def _redis_cache_client():
+    url = os.getenv("KV_REST_API_URL") or os.getenv("UPSTASH_REDIS_REST_URL")
+    token = os.getenv("KV_REST_API_TOKEN") or os.getenv("UPSTASH_REDIS_REST_TOKEN")
+    if not (url and token):
+        return None
+    try:
+        from upstash_redis import Redis  # type: ignore
+
+        return Redis(url=url, token=token)
+    except Exception as exc:  # noqa: BLE001 - 캐시는 본 기능이 아니므로 실패 허용
+        logger.warning("notice-cache redis init failed: %s", exc)
+        return None
+
+
+def _cache_notices(code: str, rows: List[Dict[str, str]]) -> None:
+    if not rows:
+        return
+    try:
+        client = _redis_cache_client()
+        if client is not None:
+            client.set(
+                f"carrier_notices:{code}",
+                json.dumps(rows, ensure_ascii=False),
+                ex=_NOTICES_CACHE_TTL,
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("notice-cache save failed (%s): %s", code, exc)
+
+
+def _load_cached_notices(code: str) -> List[Dict[str, str]]:
+    try:
+        client = _redis_cache_client()
+        if client is None:
+            return []
+        raw = client.get(f"carrier_notices:{code}")
+        if isinstance(raw, (tuple, list)):  # upstash-redis 반환 래핑 방어
+            raw = raw[0] if raw else None
+        if not raw:
+            return []
+        rows = json.loads(raw)
+        return rows if isinstance(rows, list) else []
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("notice-cache load failed (%s): %s", code, exc)
+        return []
+
+
 def fetch_roaming_notices(
     database_url: str | None = None,  # 더 이상 사용하지 않음(호환 유지)
     limit_per_carrier: int = 3,
@@ -184,6 +239,13 @@ def fetch_roaming_notices(
     for code in CARRIER_ORDER:
         try:
             result[code] = _COLLECTORS[code](limit_per_carrier)
-        except Exception as exc:
+            _cache_notices(code, result[code])
+        except Exception as exc:  # noqa: BLE001 - 통신사별 격리 목적
             logger.error("Failed to scrape roaming notices for %s: %s", code, exc)
+            cached = _load_cached_notices(code)
+            if cached:
+                logger.warning(
+                    "%s: falling back to last-known notices (%d rows)", code, len(cached)
+                )
+                result[code] = cached
     return result
